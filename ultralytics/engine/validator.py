@@ -176,9 +176,16 @@ class BaseValidator:
                     model.set_head_attr(max_det=self.args.max_det, agnostic_nms=self.args.agnostic_nms)
             with torch_distributed_zero_first(LOCAL_RANK):
                 self.args.data = convert_ndjson_to_yolo_if_needed(self.args.data)
+            ddp_device = self.args.device[0] if isinstance(self.args.device, (list, tuple)) else self.args.device
             model = AutoBackend(
                 model=model or self.args.model,
-                device=select_device(self.args.device) if RANK == -1 else torch.device("cuda", RANK),
+                device=(
+                    select_device(self.args.device)
+                    if RANK == -1
+                    else torch.device("npu", LOCAL_RANK)
+                    if str(ddp_device).startswith("npu")
+                    else torch.device("cuda", RANK)
+                ),
                 dnn=self.args.dnn,
                 data=self.args.data,
                 fp16=self.args.half,

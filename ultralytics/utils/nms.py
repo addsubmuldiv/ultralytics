@@ -148,7 +148,9 @@ def non_max_suppression(
         else:
             boxes = x[:, :4] + c  # boxes (offset by class)
             # Speed strategy: torchvision for val or already loaded (faster), TorchNMS for predict (lower latency)
-            if "torchvision" in sys.modules:
+            if boxes.device.type == "npu":
+                i = TorchNMS.npu_nms(boxes, scores, iou_thres)
+            elif "torchvision" in sys.modules:
                 import torchvision  # scope as slow import
 
                 i = torchvision.ops.nms(boxes, scores, iou_thres)
@@ -295,6 +297,29 @@ class TorchNMS:
             order = rest[iou <= iou_threshold]
 
         return keep[:keep_idx]
+
+    @staticmethod
+    def npu_nms(boxes: torch.Tensor, scores: torch.Tensor, iou_threshold: float) -> torch.Tensor:
+        """NPU-native NMS using torch_npu registered operators, with a pure-torch NPU fallback."""
+        if boxes.numel() == 0:
+            return torch.empty((0,), dtype=torch.int64, device=boxes.device)
+
+        if boxes.dtype not in {torch.float16, torch.float32}:
+            boxes = boxes.float()
+            scores = scores.float()
+
+        try:
+            selected, valid = torch.ops.npu.npu_nms_v4(
+                boxes,
+                scores,
+                boxes.shape[0],
+                scores.new_tensor(iou_threshold),
+                scores.new_tensor(float("-inf")),
+                False,
+            )
+            return selected[: int(valid.item())].to(torch.long)
+        except (AttributeError, RuntimeError):
+            return TorchNMS.nms(boxes, scores, iou_threshold)
 
     @staticmethod
     def batched_nms(

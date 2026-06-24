@@ -125,9 +125,15 @@ class BaseTrainer:
         self.hub_session = overrides.pop("session", None)  # HUB
         self.args = get_cfg(cfg, overrides)
         self.check_resume(overrides)
-        self.device = select_device(self.args.device)
+        requested_device = self.args.device
+        self.device = select_device(requested_device)
         # Update "-1" devices so post-training val does not repeat search
-        self.args.device = os.getenv("CUDA_VISIBLE_DEVICES") if "cuda" in str(self.device) else str(self.device)
+        if "cuda" in str(self.device):
+            self.args.device = os.getenv("CUDA_VISIBLE_DEVICES")
+        elif self.device.type == "npu" and "," in str(requested_device):
+            self.args.device = requested_device
+        else:
+            self.args.device = str(self.device)
         self.validator = None
         self.metrics = None
         self.plots = {}
@@ -255,11 +261,18 @@ class BaseTrainer:
 
     def _setup_ddp(self):
         """Initialize and set the DistributedDataParallel parameters for training."""
-        torch.cuda.set_device(RANK)
-        self.device = torch.device("cuda", RANK)
-        os.environ["TORCH_NCCL_BLOCKING_WAIT"] = "1"  # set to enforce timeout
+        if self.device.type == "npu":
+            if not hasattr(dist, "is_hccl_available") or not dist.is_hccl_available():
+                raise RuntimeError("HCCL distributed backend is required for NPU DDP training.")
+            torch.npu.set_device(self.device.index)
+            backend = "hccl"
+        else:
+            torch.cuda.set_device(RANK)
+            self.device = torch.device("cuda", RANK)
+            os.environ["TORCH_NCCL_BLOCKING_WAIT"] = "1"  # set to enforce timeout
+            backend = "nccl" if dist.is_nccl_available() else "gloo"
         dist.init_process_group(
-            backend="nccl" if dist.is_nccl_available() else "gloo",
+            backend=backend,
             timeout=timedelta(seconds=10800),  # 3 hours
             rank=RANK,
             world_size=self.world_size,
@@ -338,8 +351,11 @@ class BaseTrainer:
             self.amp = self.amp.int()  # gloo errors with boolean
             dist.broadcast(self.amp, src=0)  # broadcast from rank 0 to all other ranks
         self.amp = bool(self.amp)  # as boolean
+        scaler_device = self.device.type if self.device.type in {"cuda", "npu"} else "cuda"
         self.scaler = (
-            torch.amp.GradScaler("cuda", enabled=self.amp) if TORCH_2_4 else torch.cuda.amp.GradScaler(enabled=self.amp)
+            torch.amp.GradScaler(scaler_device, enabled=self.amp)
+            if TORCH_2_4
+            else torch.cuda.amp.GradScaler(enabled=self.amp)
         )
         # Check imgsz
         gs = max(int(self.model.stride.max() if hasattr(self.model, "stride") else 32), 32)  # grid size (max stride)
@@ -349,9 +365,10 @@ class BaseTrainer:
         if self.world_size > 1:
             # static_graph=True permits params used >1 time per forward (e.g. flow_model in
             # o2m+o2o pose loss branches) under torch.compile.
+            device_ids = [self.device.index] if self.device.type in {"cuda", "npu"} else None
             self.model = nn.parallel.DistributedDataParallel(
                 self.model,
-                device_ids=[RANK],
+                device_ids=device_ids,
                 static_graph=bool(self.args.compile),
                 find_unused_parameters=not bool(self.args.compile),
             )
@@ -442,7 +459,7 @@ class BaseTrainer:
 
                 # Forward
                 try:
-                    with autocast(self.amp):
+                    with autocast(self.amp, device=self.device.type):
                         batch = self.preprocess_batch(batch)
                         if self.args.compile:
                             # Decouple inference and loss calculations for improved compile performance
@@ -609,6 +626,11 @@ class BaseTrainer:
             memory = torch.mps.driver_allocated_memory()
             if fraction:
                 return __import__("psutil").virtual_memory().percent / 100
+        elif self.device.type == "npu":
+            index = self.device.index if self.device.index is not None else torch.npu.current_device()
+            memory = torch.npu.memory_reserved(index)
+            if fraction:
+                total = torch.npu.get_device_properties(index).total_memory
         elif self.device.type != "cpu":
             memory = torch.cuda.memory_reserved()
             if fraction:
@@ -624,6 +646,8 @@ class BaseTrainer:
         gc.collect()
         if self.device.type == "mps":
             torch.mps.empty_cache()
+        elif self.device.type == "npu":
+            torch.npu.empty_cache()
         elif self.device.type == "cpu":
             return
         else:

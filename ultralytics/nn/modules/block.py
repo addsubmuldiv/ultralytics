@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import math
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -2070,4 +2072,20 @@ class RealNVP(nn.Module):
         if x.dtype == torch.float32 and self.s[0][0].weight.dtype != torch.float32:
             self.float()
         z, log_det = self.backward_p(x)
-        return self.prior.log_prob(z) + log_det
+        return self.prior_log_prob(z) + log_det
+
+    def prior_log_prob(self, z: torch.Tensor) -> torch.Tensor:
+        """Calculate 2D Gaussian prior log-probability without torch.distributions."""
+        loc = self.loc.to(device=z.device, dtype=z.dtype)
+        cov = self.cov.to(device=z.device, dtype=z.dtype)
+        if loc.numel() != 2 or cov.shape != (2, 2):
+            return self.prior.log_prob(z)
+
+        diff = z - loc.view(1, 2)
+        x, y = diff.unbind(-1)
+        a, b = cov[0]
+        c, d = cov[1]
+        det = (a * d - b * c).clamp_min(torch.finfo(z.dtype).tiny)
+        quad = (d * x.square() - (b + c) * x * y + a * y.square()) / det
+        log_norm = z.new_tensor(2.0 * math.log(2.0 * math.pi)) + det.log()
+        return -0.5 * (quad + log_norm)

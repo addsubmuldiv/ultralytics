@@ -443,8 +443,11 @@ def run(
 
             if track_ids_to_infer and crops_to_infer:
                 for box, track_id, pred_label, pred_conf in zip(boxes, track_ids_to_infer, pred_labels, pred_confs):
-                    top2_preds = sorted(zip(pred_label, pred_conf), key=lambda x: x[1], reverse=True)
-                    label_text = " | ".join([f"{label} ({conf:.2f})" for label, conf in top2_preds])
+                    if isinstance(pred_label, str):
+                        label_text = f"{pred_label} ({pred_conf:.2f})"
+                    else:
+                        top2_preds = sorted(zip(pred_label, pred_conf), key=lambda x: x[1], reverse=True)
+                        label_text = " | ".join([f"{label} ({conf:.2f})" for label, conf in top2_preds])
                     annotator.box_label(box, label_text, color=(0, 0, 255))
 
         # Write the annotated frame to the output video

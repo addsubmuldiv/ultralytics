@@ -179,22 +179,33 @@ def select_device(device="", newline=False, verbose=True):
         if not hasattr(torch, "npu") or not torch.npu.is_available():
             raise ValueError(f"Invalid NPU 'device={device}' requested. Ascend NPU is not available.")
 
-        # Parse 'npu' or 'npu:N' (multi-NPU not yet supported)
-        suffix = device[3:]
-        if suffix == "":
-            idx = 0
-        elif suffix.startswith(":") and suffix[1:].isdigit():
-            idx = int(suffix[1:])
-        else:
-            raise ValueError(f"Invalid NPU 'device={device}' format. Use 'npu' or 'npu:0'.")
+        parts = [x for x in device.split(",") if x]
+        indices = []
+        for part in parts:
+            suffix = part[3:]
+            if part == "npu":
+                indices.append(0)
+            elif suffix.startswith(":") and suffix[1:].isdigit():
+                indices.append(int(suffix[1:]))
+            else:
+                raise ValueError(f"Invalid NPU 'device={device}' format. Use 'npu', 'npu:0' or 'npu:0,npu:1'.")
 
         n = torch.npu.device_count()
-        if idx >= n:
+        if max(indices) >= n:
             raise ValueError(f"Invalid NPU 'device={device}' requested. Only {n} NPU(s) available.")
+        if len(indices) != len(set(indices)):
+            raise ValueError(f"Invalid NPU 'device={device}' requested. Duplicate NPU devices are not allowed.")
 
+        local_rank = int(os.getenv("LOCAL_RANK", -1))
+        if local_rank >= len(indices):
+            raise ValueError(f"Invalid NPU 'device={device}' requested for LOCAL_RANK={local_rank}.")
+        idx = indices[local_rank] if local_rank >= 0 else indices[0]
         torch.npu.set_device(idx)
         if verbose:
-            LOGGER.info(f"{s}NPU:{idx} ({torch.npu.get_device_name(idx)})\n")
+            space = " " * len(s)
+            for i, npu_idx in enumerate(indices):
+                s += f"{'' if i == 0 else space}NPU:{npu_idx} ({torch.npu.get_device_name(npu_idx)})\n"
+            LOGGER.info(s)
         return torch.device(f"npu:{idx}")
 
     # Auto-select GPUs
